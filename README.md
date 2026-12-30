@@ -79,6 +79,56 @@ Di editor, slider **Volume musik latar** (default 18%) dan **Volume efek suara**
 ### Catatan ruang disk di Cloud Shell
 Pemisahan `$HOME` hanya 4,8 GB (terpakai ~3,9 GB oleh environment + `node_modules`), sementara HyperFrames menolak render bila ruang bebas di direktori kerja < 1 GB. Karena itu komposisi dan file sementara render dibuat di `/tmp/gerakkata` (overlay ~29 GB bebas), lalu MP4 final disalin ke `storage/renders/` di `$HOME`. Untuk render penuh, jalankan `npm cache clean --force` bila perlu dan pastikan `bash scripts/check-env.sh` menunjukkan ruang bebas yang cukup.
 
+## Deploy ke Cloudflare (Cloudflare Tunnel)
+
+GerakKata tidak bisa berjalan langsung di **Cloudflare Workers/Pages** karena memakai SQLite lokal (`better-sqlite3`), worker Node terpisah, `child_process` (FFmpeg), headless Chrome (HyperFrames), dan penyimpanan berkas lokal. Jalur **Cloudflare Containers** bisa menjalankan proses tersebut, tetapi mewajibkan paket **Workers Paid ($5/bulan)** dan penulisan ulang ke D1/R2/Queues sehingga melanggar prinsip zero-cost.
+
+Cara deploy gratis ke Cloudflare tanpa mengubah arsitektur adalah **Cloudflare Tunnel**: Cloudflare menjadi pintu HTTPS publik ke server produksi Next.js + worker render yang berjalan di Cloud Shell (atau VPS Linux Anda). Database, render MP4, dan pratinjau port 8080 tetap berjalan seperti biasa.
+
+### Menjalankan Quick Tunnel (tanpa akun Cloudflare)
+
+```bash
+# Deploy produksi + worker + Quick Tunnel (URL https://*.trycloudflare.com)
+bash scripts/deploy-cloudflare.sh start
+
+# Sangat disarankan: batasi akses ke email Anda lewat PIN sekali pakai (OTP) Cloudflare.
+# Pengunjung tidak butuh akun Cloudflare; hanya email terdaftar yang bisa masuk.
+ALLOWED_EMAILS="emailanda@contoh.com" bash scripts/deploy-cloudflare.sh start
+
+# Cek status proses dan health check publik
+bash scripts/deploy-cloudflare.sh status
+
+# Hentikan tunnel, worker, dan server web milik script ini
+bash scripts/deploy-cloudflare.sh stop
+```
+
+Yang dilakukan script secara otomatis:
+- Menginstal dependensi render bila hilang (`scripts/ensure-render-deps.sh`), memastikan `.env` ada, menjalankan `prisma generate` + `prisma migrate deploy`, lalu `next build`.
+- Menjalankan server produksi Next.js di `127.0.0.1:8081` dan **satu** worker render. Server `npm run dev` di port 8080 (Cloud Shell Web Preview) tidak diganggu.
+- Mengunduh `cloudflared` versi tetap (`2026.12.2`, mendukung `--allowed-mail`) ke `$HOME/.local/bin/cloudflared` bila belum tersedia, sehingga tetap ada saat Cloud Shell dibuka ulang.
+- Menyimpan PID dan log di `storage/cloudflare/{web,worker,tunnel}.{pid,log}`.
+
+### Batasan dan catatan penting Quick Tunnel
+- **Keterlambatan DNS 2–14 menit:** Cloudflare saat ini mengalami keterlambatan publikasi record DNS untuk Quick Tunnel baru (dikonfirmasi tim Cloudflare di `cloudflare/cloudflared#1835`). URL bisa muncul dan konektor `cloudflared` sudah `ready`, tetapi hostname masih `NXDOMAIN` beberapa menit. **Jangan langsung me-restart `cloudflared`** karena proses publikasi DNS akan terulang dari awal. Script menunggu hingga 15 menit (`EDGE_VERIFY_TIMEOUT_SEC`).
+- **Keamanan akses:** GerakKata v1 tidak punya login bawaan. URL publik yang terbuka memungkinkan siapa pun yang memiliki tautan memakai kuota `GEMINI_API_KEY` Anda dan memicu render. Gunakan `ALLOWED_EMAILS` (atau **Cloudflare Access** bila memakai domain sendiri).
+- **Masa hidup Cloud Shell:** URL dan layanan hanya hidup selama VM Cloud Shell dan prosesnya berjalan. Cloud Shell dapat dimatikan setelah tidak aktif; `$HOME` (database SQLite, MP4 di `storage/renders/`, `.env`, cache Chrome, dan binary `cloudflared`) tetap tersimpan, tetapi paket sistem seperti `ffmpeg` perlu dipasang ulang (ditangani otomatis oleh script). Setelah membuka Cloud Shell baru, jalankan lagi `bash scripts/deploy-cloudflare.sh start` (URL Quick Tunnel akan berubah).
+- **Batas resmi Quick Tunnel:** untuk testing/pengembangan, tanpa jaminan uptime, maksimal 200 request serentak (kelebihan mendapat `429`), dan tidak mendukung Server-Sent Events (GerakKata memakai polling sehingga tidak terpengaruh). Timeout proxy HTTP Cloudflare (~100 detik) juga dapat memutus permintaan pembuatan storyboard yang sangat lama; proses render video tidak terpengaruh karena berjalan lewat antrean SQLite dan dipoll UI.
+- **API key Gemini:** isi `GEMINI_API_KEY` di `.env` agar tombol **Buat storyboard** dan **Regenerasi** berfungsi, lalu jalankan `bash scripts/deploy-cloudflare.sh restart`. Tanpa kunci itu, **Impor JSON** dan render video tetap bisa dipakai.
+
+### Menggunakan Named Tunnel (domain sendiri, URL tetap)
+
+Untuk hostname tetap seperti `gerak.domainanda.com` (lebih stabil daripada Quick Tunnel):
+1. Buat tunnel di dashboard Cloudflare (**Networking > Tunnels**), lalu pada bagian *Published application* isi hostname `gerak.domainanda.com` dengan service URL `http://127.0.0.1:8081`. Salin *tunnel token*-nya.
+2. Jalankan script tanpa menaruh token di command line (token dibaca dari environment `TUNNEL_TOKEN`):
+
+```bash
+TUNNEL_TOKEN="<token-dari-dashboard>" \
+PUBLIC_URL="https://gerak.domainanda.com" \
+bash scripts/deploy-cloudflare.sh start
+```
+
+Lindungi hostname tersebut dengan **Cloudflare Access** (email OTP / One-time PIN gratis untuk penggunaan kecil) di menu **Zero Trust > Access controls > Applications**.
+
 ## Lisensi
 - HyperFrames: Apache 2.0.
 - GSAP: Standard "No Charge" GSAP License (Webflow) — gratis untuk penggunaan komersial; rincian di `AGENTS.md`.
