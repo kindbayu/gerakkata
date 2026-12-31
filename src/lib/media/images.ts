@@ -29,6 +29,9 @@ const BAD_TITLE_KEYWORDS = [
 
 const MIN_WIDTH = 300;
 const MIN_HEIGHT = 200;
+const IMAGE_FETCH_TIMEOUT_MS = 8_000;
+const TRANSLATE_TIMEOUT_MS = 5_000;
+const RELATED_IMAGE_BUDGET_MS = 30_000;
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -100,9 +103,12 @@ async function searchOpenverse(query: string): Promise<ImageCandidate[]> {
       const url = `${OPENVERSE_ENDPOINT}?q=${encodeURIComponent(cleaned)}&page_size=10`;
       const response = await fetch(url, {
         headers: { "User-Agent": "GerakKata/1.0 (motion video generator)" },
+        signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
       });
-      if (response.status === 429 || response.status >= 500) {
-        await sleep(1000 * (attempt + 1));
+      // Openverse rate-limits shared IPs; a retry only delays the Wikimedia fallback.
+      if (response.status === 429) return [];
+      if (response.status >= 500) {
+        await sleep(500 * (attempt + 1));
         continue;
       }
       if (!response.ok) return [];
@@ -164,9 +170,11 @@ async function searchWikimedia(query: string): Promise<ImageCandidate[]> {
         "&origin=*";
       const searchResponse = await fetch(searchUrl, {
         headers: { "User-Agent": "GerakKata/1.0 (motion video generator)" },
+        signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
       });
-      if (searchResponse.status === 429 || searchResponse.status >= 500) {
-        await sleep(1000 * (attempt + 1));
+      if (searchResponse.status === 429) return [];
+      if (searchResponse.status >= 500) {
+        await sleep(500 * (attempt + 1));
         continue;
       }
       if (!searchResponse.ok) return [];
@@ -212,15 +220,19 @@ async function searchWikimedia(query: string): Promise<ImageCandidate[]> {
   return [];
 }
 
-async function downloadFirst(candidates: ImageCandidate[], destPath: string): Promise<boolean> {
+async function downloadFirst(candidates: ImageCandidate[], destPath: string, deadline: number): Promise<boolean> {
   for (const candidate of candidates) {
+    if (Date.now() > deadline) return false;
     try {
       const imageResponse = await fetch(candidate.url, {
         headers: { "User-Agent": "GerakKata/1.0 (motion video generator)" },
+        signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
       });
       if (!imageResponse.ok) continue;
       const buffer = Buffer.from(await imageResponse.arrayBuffer());
       if (buffer.byteLength < 1024) continue;
+      // Some hosts answer errors with HTML; only save real image bytes.
+      if (!detectImageFormat(buffer)) continue;
       fs.writeFileSync(destPath, buffer);
       return true;
     } catch {
@@ -425,27 +437,27 @@ export async function generateSceneImage(prompt: string, destPath: string): Prom
 }
 
 export async function fetchRelatedImage(query: string, destPath: string): Promise<boolean> {
+  const deadline = Date.now() + RELATED_IMAGE_BUDGET_MS;
   const english = await translateQueryToEnglish(query);
 
-  const openverseQueries: string[] = [];
-  if (english) openverseQueries.push(...buildVariants(english));
-  openverseQueries.push(...buildVariants(query));
+  const queries: string[] = [];
+  if (english) queries.push(...buildVariants(english));
+  queries.push(...buildVariants(query));
   // De-duplicate while preserving order.
-  const uniqueOpenverse = Array.from(new Set(openverseQueries));
+  const uniqueQueries = Array.from(new Set(queries));
 
-  for (const q of uniqueOpenverse) {
-    const candidates = await searchOpenverse(q);
-    if (candidates.length > 0 && (await downloadFirst(candidates, destPath))) return true;
+  // Wikimedia Commons is fast and reliable from Cloud Shell, so try it first.
+  for (const q of uniqueQueries) {
+    if (Date.now() > deadline) return false;
+    const candidates = await searchWikimedia(q);
+    if (candidates.length > 0 && (await downloadFirst(candidates, destPath, deadline))) return true;
   }
 
-  const wikimediaQueries: string[] = [];
-  if (english) wikimediaQueries.push(...buildVariants(english));
-  wikimediaQueries.push(...buildVariants(query));
-  const uniqueWikimedia = Array.from(new Set(wikimediaQueries));
-
-  for (const q of uniqueWikimedia) {
-    const candidates = await searchWikimedia(q);
-    if (candidates.length > 0 && (await downloadFirst(candidates, destPath))) return true;
+  // Openverse rate-limits shared IPs (HTTP 429); use it only as a fallback.
+  for (const q of uniqueQueries) {
+    if (Date.now() > deadline) return false;
+    const candidates = await searchOpenverse(q);
+    if (candidates.length > 0 && (await downloadFirst(candidates, destPath, deadline))) return true;
   }
 
   return false;

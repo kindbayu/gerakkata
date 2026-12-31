@@ -33,6 +33,8 @@ afterEach(() => {
   fs.rmSync(destPath, { force: true });
 });
 
+const FAKE_JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2048)]);
+
 const OPENVERSE_OK = {
   results: [
     {
@@ -70,7 +72,7 @@ describe("fetchRelatedImage", () => {
       if (url.includes("api.openverse.org")) {
         return new Response(JSON.stringify(OPENVERSE_OK), { status: 200 });
       }
-      return new Response(new Uint8Array(2048), { status: 200 });
+      return new Response(FAKE_JPEG, { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -90,7 +92,7 @@ describe("fetchRelatedImage", () => {
       if (url.includes("commons.wikimedia.org")) {
         return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
       }
-      return new Response(new Uint8Array(2048), { status: 200 });
+      return new Response(FAKE_JPEG, { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -109,7 +111,7 @@ describe("fetchRelatedImage", () => {
       if (url.includes("commons.wikimedia.org")) {
         return new Response(JSON.stringify(WIKIMEDIA_OK), { status: 200 });
       }
-      return new Response(new Uint8Array(2048), { status: 200 });
+      return new Response(FAKE_JPEG, { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
 
